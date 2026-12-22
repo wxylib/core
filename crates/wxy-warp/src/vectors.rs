@@ -126,11 +126,16 @@ impl Rotation {
     }
 
     /// Rotate one target slice of components in place: `u` and `v` are
-    /// row-major over the target grid. Cells where either is `nodata` (or
-    /// NaN), or that have no source position, are left alone.
+    /// row-major over the target grid. A cell where either is `nodata` (or
+    /// NaN) is missing in both afterwards, since half a vector cannot be
+    /// turned: the other component becomes `nodata`, or NaN without one.
+    /// Cells that have no source position are left alone.
     pub fn apply_f64(&self, u: &mut [f64], v: &mut [f64], nodata: Option<f64>) {
+        let missing = |x: f64| x.is_nan() || nodata.is_some_and(|n| x == n);
+        let fill = nodata.unwrap_or(f64::NAN);
         for ((a, b), m) in u.iter_mut().zip(v.iter_mut()).zip(&self.m) {
-            if a.is_nan() || b.is_nan() || nodata.is_some_and(|n| *a == n || *b == n) {
+            if missing(*a) || missing(*b) {
+                (*a, *b) = (fill, fill);
                 continue;
             }
             if let Some((x, y)) = turn(m, *a, *b) {
@@ -142,7 +147,9 @@ impl Rotation {
     /// Rotate warped slices in place: `u` and `v` hold whole target slices
     /// one after another, of the same type. Integer values are rounded and
     /// clamped to the type, which is right for packed data whose two
-    /// components share a scale factor and have no offset.
+    /// components share a scale factor and have no offset. As in
+    /// [`Self::apply_f64`], a cell missing either component is missing in
+    /// both afterwards.
     pub fn apply(&self, u: &mut Values, v: &mut Values, nodata: Option<f64>) -> Result<()> {
         let n = self.m.len();
         macro_rules! run {
@@ -156,12 +163,16 @@ impl Rotation {
                 }
                 for (sa, sb) in $a.chunks_mut(n).zip($b.chunks_mut(n)) {
                     for ((a, b), m) in sa.iter_mut().zip(sb.iter_mut()).zip(&self.m) {
+                        let f: fn(f64) -> $t = $round;
                         let (x, y) = (*a as f64, *b as f64);
-                        if x.is_nan() || y.is_nan() || nodata.is_some_and(|d| x == d || y == d) {
+                        let missing = |z: f64| z.is_nan() || nodata.is_some_and(|d| z == d);
+                        if missing(x) || missing(y) {
+                            // an integer type is only half missing when it has nodata
+                            let fill = f(nodata.unwrap_or(f64::NAN));
+                            (*a, *b) = (fill, fill);
                             continue;
                         }
                         if let Some((p, q)) = turn(m, x, y) {
-                            let f: fn(f64) -> $t = $round;
                             (*a, *b) = (f(p), f(q));
                         }
                     }
@@ -347,6 +358,54 @@ mod tests {
         for i in [0, 1, 3] {
             let s = (u[i] as f64).hypot(v[i] as f64);
             assert!((s - 1000.0).abs() <= 1.0, "{s}");
+        }
+    }
+
+    /// A cell with one component missing must not keep the other one
+    /// unturned: both become missing.
+    #[test]
+    fn half_missing_cells_become_missing() {
+        let dst = GridSpec::from_extent("EPSG:3031", [-1e6, 1e6, -1e6, 1e6], [2, 2]);
+        let r = Rotation::new("EPSG:4326", VectorFrame::EastNorth, &dst, None).unwrap();
+
+        let mut u = vec![1.0, f64::NAN, 1.0, 1.0];
+        let mut v = vec![0.0, 0.0, f64::NAN, 0.0];
+        r.apply_f64(&mut u, &mut v, None);
+        for i in [1, 2] {
+            assert!(
+                u[i].is_nan() && v[i].is_nan(),
+                "cell {i}: {} {}",
+                u[i],
+                v[i]
+            );
+        }
+        assert!((u[3].hypot(v[3]) - 1.0).abs() < 1e-12 && v[3].abs() > 0.1);
+
+        let mut u = vec![1.0, -9999.0, 1.0, 1.0];
+        let mut v = vec![0.0, 0.0, -9999.0, 0.0];
+        r.apply_f64(&mut u, &mut v, Some(-9999.0));
+        for i in [1, 2] {
+            assert_eq!((u[i], v[i]), (-9999.0, -9999.0), "cell {i}");
+        }
+
+        let mut u = Values::I16(vec![1000, -32768, 1000, 1000]);
+        let mut v = Values::I16(vec![0, 0, -32768, 0]);
+        r.apply(&mut u, &mut v, Some(-32768.0)).unwrap();
+        let (Values::I16(u), Values::I16(v)) = (u, v) else {
+            unreachable!()
+        };
+        for i in [1, 2] {
+            assert_eq!((u[i], v[i]), (-32768, -32768), "cell {i}");
+        }
+
+        let mut u = Values::F32(vec![1.0, f32::NAN, 1.0, 1.0]);
+        let mut v = Values::F32(vec![0.0, 0.0, f32::NAN, 0.0]);
+        r.apply(&mut u, &mut v, None).unwrap();
+        let (Values::F32(u), Values::F32(v)) = (u, v) else {
+            unreachable!()
+        };
+        for i in [1, 2] {
+            assert!(u[i].is_nan() && v[i].is_nan(), "cell {i}");
         }
     }
 
