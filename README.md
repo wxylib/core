@@ -44,6 +44,14 @@ cargo run -p wxy-cli -- warp \
   https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/55/G/EN/2024/2/S2B_55GEN_20240203_0_L2A/TCI.tif \
   hobart.zarr --crs EPSG:4326 --extent 147.1 -43.1 147.6 -42.75 --size 1000 700
 
+# a vector field (ocean currents, winds): u and v warped together, then
+# turned at each target cell to the target grid's axes; --frame says
+# whether the source's are east/north or along its own grid
+# (design m39)
+cargo run -p wxy-cli -- warp currents.zarr currents_3031.zarr \
+  --source-array /uo --array /uo --v-array /vo --frame east-north \
+  --crs EPSG:3031 --extent -6.5e6 -6.5e6 6.5e6 6.5e6 --size 1300 1300 -r bilinear
+
 # any of them with --dry-run: the plan as JSON (every chunk it would
 # fetch, the bytes that costs, how the warp is chunked), reading no data
 cargo run -p wxy-cli -- zonal ../fixtures/cog/world-int16-deflate.tif box.geojson --dry-run
