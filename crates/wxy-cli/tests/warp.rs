@@ -1199,3 +1199,97 @@ async fn a_refs_table_warps_through_the_cache() {
     assert!(a.iter().any(|v| *v != -999.0));
     assert_eq!(a, b);
 }
+
+/// `--v-array --frame east-north`: uniform eastward flow on lon/lat, with
+/// a time dim, warped to EPSG:3031. A plain warp leaves (1, 0) at every
+/// cell; turned, east at longitude L points at map angle -L (x = r sin L,
+/// y = r cos L there), for every time slice, with the speed kept.
+#[tokio::test]
+async fn vector_components_turn_to_the_target_grid() {
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let (src, out) = (tmp.join("cli-uv-src.zarr"), tmp.join("cli-uv-out.zarr"));
+    for p in [&src, &out] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+    let (nt, ny, nx) = (2u64, 25u64, 180u64);
+    let n = (nt * ny * nx) as usize;
+    let grid = wxy_zarr::GridArray {
+        dims: ["time", "lat", "lon"].map(String::from).to_vec(),
+        shape: vec![nt, ny, nx],
+        chunk: vec![1, 25, 90],
+        geotransform: [-180.0, 2.0, 0.0, -30.0, 0.0, -2.0],
+        crs: Some("EPSG:4326".into()),
+        nodata: None,
+    };
+    let speed = [0.5_f32, 2.0];
+    let u: Vec<f32> = (0..n).map(|i| speed[i / (n / 2)]).collect();
+    wxy_zarr::write_path(&src, "/uo", &wxy_source::Values::F32(u), &grid)
+        .await
+        .unwrap();
+    wxy_zarr::write_path(&src, "/vo", &wxy_source::Values::F32(vec![0.0; n]), &grid)
+        .await
+        .unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_wxy"))
+        .arg("warp")
+        .arg(&src)
+        .arg(&out)
+        .args([
+            "--source-array",
+            "/uo",
+            "--array",
+            "/uo",
+            "--v-array",
+            "/vo",
+        ])
+        .args([
+            "--frame",
+            "east-north",
+            "--crs",
+            "EPSG:3031",
+            "-r",
+            "bilinear",
+        ])
+        .args([
+            "--extent", "-5e6", "-5e6", "5e6", "5e6", "--size", "50", "50",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let read = |name: &'static str| {
+        let out = out.clone();
+        async move {
+            let ds = wxy_zarr::open_path(&out, name).await.unwrap();
+            let shape = ds.collection.domains[0].shape();
+            assert_eq!(shape, vec![nt, 50, 50]);
+            read_window(&ds.source, &Window::new(vec![0; 3], shape))
+                .await
+                .unwrap()
+                .values
+                .to_f64()
+        }
+    };
+    let (u, v) = (read("/uo").await, read("/vo").await);
+    let mut checked = 0;
+    for (t, &sp) in speed.iter().enumerate() {
+        for row in 0..50 {
+            for col in 0..50 {
+                let i = t * 2500 + row * 50 + col;
+                if u[i].is_nan() || (u[i] == 0.0 && v[i] == 0.0) {
+                    continue;
+                }
+                let (x, y) = (-4.9e6 + 2e5 * col as f64, 4.9e6 - 2e5 * row as f64);
+                let want = -x.atan2(y);
+                let got = v[i].atan2(u[i]);
+                let d = (got - want + 3.0 * std::f64::consts::PI)
+                    .rem_euclid(2.0 * std::f64::consts::PI)
+                    - std::f64::consts::PI;
+                assert!(d.abs() < 1e-4, "cell {t} {row} {col}: {got} vs {want}");
+                assert!((u[i].hypot(v[i]) - sp as f64).abs() < 1e-5);
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 1000, "{checked} cells checked");
+}

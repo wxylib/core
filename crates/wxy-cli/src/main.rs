@@ -20,6 +20,8 @@ struct Cli {
     command: Command,
 }
 
+// parsed once per run, so the size of one variant does not matter
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Warp a GeoTIFF or Zarr array onto a target grid, written as GeoZarr.
@@ -187,6 +189,52 @@ struct Warp {
     /// costs, how it is chunked) and stop, reading no data.
     #[arg(long)]
     dry_run: bool,
+    /// Warp a vector field: the source array is its first component (u)
+    /// and this names the second (v) in the same Zarr source. Both are
+    /// warped, then turned at each target cell to the target grid's axes
+    /// (east/north on a lon/lat target), as `--frame` says the source's
+    /// are. Needs --frame.
+    #[arg(
+        long,
+        value_name = "ARRAY",
+        requires = "frame",
+        conflicts_with = "v_source"
+    )]
+    v_array: Option<String>,
+    /// As --v-array, with the second component in another source (such
+    /// as a second GeoTIFF on the same grid).
+    #[arg(long, value_name = "SOURCE", requires = "frame")]
+    v_source: Option<PathBuf>,
+    /// Array to write the second component to (default: the --v-array
+    /// name, else /v).
+    #[arg(long, value_name = "ARRAY")]
+    v_output: Option<String>,
+    /// What the source's two components mean: east-north (u eastward, v
+    /// northward, as CF eastward_sea_water_velocity) or grid (along the
+    /// source grid's x and y axes, as CF sea_water_x_velocity, on a
+    /// conformal grid).
+    #[arg(long, value_enum)]
+    frame: Option<VecFrame>,
+    /// The source's CRS, replacing what the source records (or fails to:
+    /// a GeoTIFF with a user-defined projection, a Zarr store whose
+    /// grid_mapping is missing).
+    #[arg(long, value_name = "CRS")]
+    source_crs: Option<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum VecFrame {
+    EastNorth,
+    Grid,
+}
+
+impl From<VecFrame> for wxy_warp::VectorFrame {
+    fn from(f: VecFrame) -> Self {
+        match f {
+            VecFrame::EastNorth => wxy_warp::VectorFrame::EastNorth,
+            VecFrame::Grid => wxy_warp::VectorFrame::Grid,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -404,6 +452,18 @@ async fn open_cached(
 }
 
 /// Choose the CF cell bounds of a curvilinear source as its placement.
+/// Give every spatial mapping of `domains` the CRS `def`.
+fn set_crs(domains: &mut [wxy_domain::Domain], def: &str) {
+    for d in domains {
+        let n = d.dims.len();
+        for m in &mut d.mappings {
+            if n >= 2 && m.dims.iter().all(|&i| i + 2 >= n) {
+                m.frame = wxy_domain::Frame::Crs(def.to_string());
+            }
+        }
+    }
+}
+
 fn use_bounds(d: &mut wxy_domain::Domain) -> Result<(), Failure> {
     let k = d
         .mappings
@@ -714,6 +774,10 @@ async fn warp(w: Warp) -> Result<(), Failure> {
     if w.bounds {
         use_bounds(&mut src.domains[0])?;
     }
+    if let Some(c) = &w.source_crs {
+        wxy_warp::check_crs(c)?;
+        set_crs(&mut src.domains, c);
+    }
     let (e, s) = (&w.extent, &w.size);
     if e[0] >= e[2] || e[1] >= e[3] {
         return Err("--extent must be xmin ymin xmax ymax with min < max".into());
@@ -753,6 +817,60 @@ async fn warp(w: Warp) -> Result<(), Failure> {
     let k = wxy_warp::choose_overview(&src.domains[0], &widths, &dst, &opts)?.map_or(0, |k| k + 1);
     let (level, domain) = (&*src.levels[k], &src.domains[k]);
 
+    // A vector field: the second component, on the same grid, and the
+    // rotation from the source's frame to the target's axes.
+    let vector = match (&w.v_array, &w.v_source) {
+        (None, None) => None,
+        (va, vs) => {
+            let frame = w.frame.expect("clap requires --frame");
+            let (path, array) = match (va, vs) {
+                (Some(a), _) => (&w.source, a.as_str()),
+                (None, Some(p)) => (p, w.source_array.as_str()),
+                (None, None) => unreachable!(),
+            };
+            let mut v = open_cached(path, array, cache.as_ref(), w.remap.as_deref()).await?;
+            if w.bounds {
+                use_bounds(&mut v.domains[0])?;
+            }
+            if let Some(c) = &w.source_crs {
+                set_crs(&mut v.domains, c);
+            }
+            if v.levels.len() <= k || v.domains[k].shape() != domain.shape() {
+                return Err("the second component must be on the same grid as the first".into());
+            }
+            let same_nodata = match (v.nodata, src.nodata) {
+                (Some(a), Some(b)) => a == b || (a.is_nan() && b.is_nan()),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            if v.levels[k].dtype() != level.dtype() || !same_nodata {
+                return Err("the two components must share a data type and nodata".into());
+            }
+            let x = domain.dims.len().saturating_sub(1);
+            let curvilinear = domain
+                .primary_for(x)
+                .is_some_and(|m| matches!(m.positions, wxy_domain::Positions::Curvilinear(_)));
+            if curvilinear && matches!(frame, VecFrame::Grid) {
+                return Err(
+                    "grid-relative components on a curvilinear grid need the grid's own \
+                            angle (such as ROMS `angle`), which wxy does not read yet; \
+                            east/north components work"
+                        .into(),
+                );
+            }
+            let grid = wxy_warp::SourceGrid::from_domain(domain)?;
+            let rotation = wxy_warp::Rotation::new(&grid.crs, frame.into(), &dst, None)?;
+            let name = w
+                .v_output
+                .clone()
+                .or_else(|| w.v_array.clone())
+                .unwrap_or_else(|| "/v".into());
+            if name.trim_matches('/') == w.array.trim_matches('/') {
+                return Err("--v-output must differ from --array".into());
+            }
+            Some((v, rotation, name))
+        }
+    };
+
     // One plan for every slice of the leading dims; the slices stream
     // through in batches of whole source chunks, each written as it is
     // warped.
@@ -780,8 +898,21 @@ async fn warp(w: Warp) -> Result<(), Failure> {
     grid.crs = Some(w.crs);
     grid.nodata = w.nodata.or(src.nodata);
     let out = wxy_zarr::create_path(&w.output, &w.array, level.dtype(), &grid).await?;
-    for batch in plan.batches(&level.grid().chunk, wxy_warp::BATCH_BYTES) {
-        let buf = plan.warp_slices(level, &batch).await?;
+    let v_out = match &vector {
+        Some((_, _, name)) => {
+            Some(wxy_zarr::create_path(&w.output, name, level.dtype(), &grid).await?)
+        }
+        None => None,
+    };
+    // the two components fetched in batches of half the size
+    let batch_bytes = wxy_warp::BATCH_BYTES / if vector.is_some() { 2 } else { 1 };
+    for batch in plan.batches(&level.grid().chunk, batch_bytes) {
+        let mut buf = plan.warp_slices(level, &batch).await?;
+        if let (Some((v, rotation, _)), Some(v_out)) = (&vector, &v_out) {
+            let mut vbuf = plan.warp_slices(&*v.levels[k], &batch).await?;
+            rotation.apply(&mut buf.values, &mut vbuf.values, grid.nodata)?;
+            v_out.write_window(&vbuf.window, &vbuf.values).await?;
+        }
         out.write_window(&buf.window, &buf.values).await?;
     }
     if let (Some(cache), Some((store, _))) = (&cache, &src.refs) {
@@ -801,6 +932,21 @@ async fn warp(w: Warp) -> Result<(), Failure> {
     }
     if w.source.is_dir() {
         copy_leading_coordinates(&w.source, &w.source_array, &w.output, &w.array, domain)?;
+    }
+    if let Some((_, rotation, name)) = &vector {
+        let [ncol, nrow] = rotation.size();
+        let worst = (0..nrow)
+            .flat_map(|r| (0..ncol).map(move |c| (c, r)))
+            .map(|(c, r)| rotation.angle(c, r).abs())
+            .filter(|a| a.is_finite())
+            .fold(0.0_f64, f64::max);
+        eprintln!(
+            "vectors: {} and {name} turned from the source's {} frame to the target grid's axes \
+             (largest turn {worst:.1} degrees)",
+            w.array,
+            w.frame
+                .map_or("", |f| wxy_warp::VectorFrame::from(f).name())
+        );
     }
     Ok(())
 }

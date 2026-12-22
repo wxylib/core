@@ -49,6 +49,8 @@ pub mod crs;
 mod explain;
 mod extract;
 mod rasterize;
+pub mod vectors;
+pub use vectors::{Rotation, VectorFrame};
 mod zonal;
 
 pub use cover::{
